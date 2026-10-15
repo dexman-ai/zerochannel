@@ -2,7 +2,10 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-High-performance, lock-free, non-blocking single-writer multi-reader (SWMR) inter-process communication (IPC) over shared memory for fixed-size producer/consumer data flows. Enables lock-free, zero-copy streaming of camera frames, sensor feeds, and other high-throughput process pipelines.
+High-performance, lock-free, non-blocking single-writer multi-reader (SWMR) inter-process communication (IPC) over shared memory for fixed-size producer/consumer data flows. Enables zero-copy streaming of camera frames, sensor feeds, telemetry, and other high-throughput process pipelines.
+
+_**Note**: ZeroChannel is tiny, fast, and easy-to-reason-about, at the expense of higher-level features such as backpressure, multi-reader zero-copy, delivery guarantees, discovery, and broader messaging patterns.  If you need those features, consider using [iceoryx2](https://github.com/eclipse-iceoryx/iceoryx2)._  
+
 
 ## Overview
 
@@ -17,11 +20,16 @@ Both paths are fully lock-free and work on x86_64 and aarch64 targets.
 
 - **Lock-free**: No mutexes or spinlocks; all synchronization via atomic operations
 - **Zero-copy access**: Optional read and write paths that borrow slots in place without copying
-- **Cross-platform**: Linux (x86_64, aarch64) and Windows (x86_64)
-- **Type-safe**: Generic `Writer<T>`/`Reader<T>` over any fixed-size element, with concrete aliases for bytes and `f64`
+
+
+- **Liveliness**: the writer never blocks on slow readers. Slow readers miss old messages instead.
+- **Bounded memory**: the channel size is fixed.
+- **Bounded latency**: readers can choose to only read the latest data.
 - **`no_std` core**: The ring protocol lives in a dependency-free `zerochannel-core` crate; the OS-facing half is a thin wrapper
 - **Python support**: Full PyO3 bindings expose the channel to Python, releasing the GIL for every copy
-- **Lossy reads**: Readers can safely lag behind the writer; old entries are silently skipped
+- **Cross-platform**: Linux (x86_64, aarch64) and Windows (x86_64)
+Deterministic behavior: the system always converges toward the newest state.
+Better fit for state streams: things like sensor values, positions, prices, telemetry, or UI state usually care about “current,” not “all history.”
 
 ## Installation
 
