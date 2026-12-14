@@ -13,8 +13,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use shared_memory::{Shmem, ShmemConf};
 use zerochannel_core::{
-    check_dtype, check_geometry, init_header, read_header, required_bytes, segment_owner,
-    validate_header, Dtype, Header, ZeroChannelError,
+    check_dtype, check_geometry, check_schema, init_header, read_header, schema_of,
+    segment_bytes, segment_owner, validate_header, Dtype, Header, ZeroChannelError,
 };
 
 // ── Process liveness ────────────────────────────────────────────────────────
@@ -167,14 +167,15 @@ pub(crate) fn header_of(shmem: &Shmem) -> Result<Option<Header>, ZeroChannelErro
 /// # Safety
 ///
 /// `base` must point at a mapped segment of at least
-/// `required_bytes(payload_bytes, entry_count)` bytes.
+/// `segment_bytes(payload_bytes, entry_count, schema.len())` bytes.
 pub(crate) unsafe fn init_segment(
     base: *mut u8,
     payload_bytes: usize,
     entry_count: usize,
     dtype: Dtype,
+    schema: &[u8],
 ) {
-    init_header(base, payload_bytes, entry_count, dtype, current_pid());
+    init_header(base, payload_bytes, entry_count, dtype, current_pid(), schema);
 }
 
 /// Create a new shared-memory segment and write the header.
@@ -187,8 +188,9 @@ fn create_segment(
     payload_bytes: usize,
     entry_count: usize,
     dtype: Dtype,
+    schema: &[u8],
 ) -> Result<Option<Shmem>, ZeroChannelError> {
-    let size = required_bytes(payload_bytes, entry_count);
+    let size = segment_bytes(payload_bytes, entry_count, schema.len());
     let shmem = match ShmemConf::new().os_id(name).size(size).create() {
         Ok(shmem) => shmem,
         Err(shared_memory::ShmemError::MappingIdExists) => return Ok(None),
@@ -199,7 +201,7 @@ fn create_segment(
         }
     };
     // SAFETY: the mapping was just created with exactly `size` bytes.
-    unsafe { init_segment(shmem.as_ptr(), payload_bytes, entry_count, dtype) };
+    unsafe { init_segment(shmem.as_ptr(), payload_bytes, entry_count, dtype, schema) };
     Ok(Some(shmem))
 }
 
@@ -218,6 +220,10 @@ fn create_segment(
 /// Ownership never moves away from a live holder; a deed left by a process that
 /// died is adopted by the next bidder, which is what reclaims a leaked name.
 ///
+/// The schema belongs with the geometry: a creator stores `schema` (or none),
+/// and a participant that supplies one and finds an existing segment must
+/// find the same bytes there. `None` accepts whatever schema the segment has.
+///
 /// Returns `(shmem, header)` on success or `None` when `delayed_connect` is
 /// true and the segment does not exist yet.
 pub(crate) fn open_or_create(
@@ -225,12 +231,21 @@ pub(crate) fn open_or_create(
     payload_bytes: Option<usize>,
     entry_count: Option<usize>,
     dtype: Dtype,
+    schema: Option<&[u8]>,
     delayed_connect: bool,
 ) -> Result<Option<(Shmem, Header)>, ZeroChannelError> {
+    if let Some(schema) = schema {
+        check_schema(schema)?;
+        if payload_bytes.is_none() || entry_count.is_none() {
+            return Err(ZeroChannelError::InvalidArgument(
+                "a schema can only be supplied together with entry_length and entry_count".into(),
+            ));
+        }
+    }
     match (payload_bytes, entry_count) {
         (Some(pb), Some(tc)) => {
             check_geometry(pb, tc)?;
-            if let Some(shmem) = create_segment(name, pb, tc, dtype)? {
+            if let Some(shmem) = create_segment(name, pb, tc, dtype, schema.unwrap_or(&[]))? {
                 let header = header_of(&shmem)?.ok_or_else(|| {
                     ZeroChannelError::OsError("freshly created segment has no header".into())
                 })?;
@@ -256,6 +271,16 @@ pub(crate) fn open_or_create(
                 Some(header) => {
                     validate_header(&header, pb, tc)?;
                     check_dtype(&header, dtype)?;
+                    check_span(&shmem, &header)?;
+                    if let Some(schema) = schema {
+                        // SAFETY: `check_span` confirmed the mapping covers the schema.
+                        if unsafe { schema_of(shmem.as_ptr(), &header) } != schema {
+                            return Err(ZeroChannelError::InvalidArgument(format!(
+                                "schema mismatch: channel '{name}' already exists with a \
+                                 different schema"
+                            )));
+                        }
+                    }
                     // SAFETY: `shmem` is mapped and carries a valid header.
                     let won = claim_segment(unsafe { segment_owner(shmem.as_ptr()) });
                     shmem.set_owner(won);
@@ -265,14 +290,15 @@ pub(crate) fn open_or_create(
                     // A creator died between reserving the name and writing the
                     // header, leaving a valid mapping with no magic. We supplied
                     // geometry, so we are entitled to initialize it.
-                    if shmem.len() < required_bytes(pb, tc) {
+                    let schema = schema.unwrap_or(&[]);
+                    if shmem.len() < segment_bytes(pb, tc, schema.len()) {
                         return Err(ZeroChannelError::InvalidArgument(format!(
                             "abandoned segment '{name}' is too small for the requested geometry"
                         )));
                     }
                     // SAFETY: the mapping is at least `required_bytes` long,
                     // as just checked.
-                    unsafe { init_segment(shmem.as_ptr(), pb, tc, dtype) };
+                    unsafe { init_segment(shmem.as_ptr(), pb, tc, dtype, schema) };
                     let header = header_of(&shmem)?.ok_or_else(|| {
                         ZeroChannelError::OsError("segment has no header after init".into())
                     })?;
@@ -317,7 +343,29 @@ pub(crate) fn try_attach(
         return Ok(None);
     }
     check_dtype(&header, dtype)?;
+    check_span(&shmem, &header)?;
     Ok(Some((shmem, header)))
+}
+
+/// Reject a segment shorter than its header says, so the ring and schema
+/// accessors never read past the mapping.
+fn check_span(shmem: &Shmem, header: &Header) -> Result<(), ZeroChannelError> {
+    if shmem.len() < header.segment_bytes() {
+        return Err(ZeroChannelError::InvalidArgument(format!(
+            "segment is {} bytes, its header describes {}",
+            shmem.len(),
+            header.segment_bytes()
+        )));
+    }
+    Ok(())
+}
+
+/// Copy of the schema of a mapped, validated segment (`None` when it has none).
+pub(crate) fn schema_copy(shmem: &Shmem, header: &Header) -> Option<Vec<u8>> {
+    // SAFETY: every segment handed out by this module was created with this
+    // geometry or passed `check_span`, so the schema lies inside the mapping.
+    let schema = unsafe { schema_of(shmem.as_ptr(), header) };
+    (!schema.is_empty()).then(|| schema.to_vec())
 }
 
 /// Remove a channel's shared-memory segment from the system by name.

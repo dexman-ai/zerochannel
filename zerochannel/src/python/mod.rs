@@ -16,13 +16,34 @@ mod writer;
 mod zerocopy;
 
 use errors::{ChannelRoleConflict, IntoPyResult};
+use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyString};
 use reader::{PyBytesReader, PyFloat64Reader};
 use writer::{PyBytesWriter, PyFloat64Writer};
 use zerocopy::{PyReadHandle, PyWriteHandle};
 
 /// Bytes per `float64` element.
 const F64_BYTES: usize = 8;
+
+/// The bytes of a `schema=` argument: `bytes`, or `str` encoded as UTF-8.
+fn schema_arg(schema: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Vec<u8>>> {
+    let Some(schema) = schema else {
+        return Ok(None);
+    };
+    if let Ok(text) = schema.cast::<PyString>() {
+        return Ok(Some(text.to_str()?.as_bytes().to_vec()));
+    }
+    if let Ok(bytes) = schema.cast::<PyBytes>() {
+        return Ok(Some(bytes.as_bytes().to_vec()));
+    }
+    Err(PyTypeError::new_err("schema must be str or bytes"))
+}
+
+/// A channel's schema as Python `bytes`, or `None`.
+fn schema_value<'py>(py: Python<'py>, schema: Option<&[u8]>) -> Option<Bound<'py, PyBytes>> {
+    schema.map(|s| PyBytes::new(py, s))
+}
 
 // ── Module registration ─────────────────────────────────────────────────────
 

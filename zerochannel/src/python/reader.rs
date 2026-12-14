@@ -6,13 +6,43 @@
 
 use crate::python::errors::{check_out, IntoPyResult};
 use crate::python::zerocopy::{HandleReader, Layout, PyReadHandle};
-use crate::python::F64_BYTES;
+use crate::python::{schema_arg, schema_value, F64_BYTES};
 use crate::{Dtype, RawReader};
 use numpy::{PyArray1, PyArrayMethods};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use std::cell::Cell;
 
+/// Open a reader; a `schema` makes it create the channel with that schema
+/// (or check it), which needs the geometry and the one-copy path.
+fn open_reader(
+    name: &str,
+    payload_bytes: Option<usize>,
+    entry_count: Option<usize>,
+    dtype: Dtype,
+    delayed_connect: bool,
+    enable_zero_copy: bool,
+    schema: Option<&Bound<'_, PyAny>>,
+) -> PyResult<RawReader> {
+    match schema_arg(schema)? {
+        None if enable_zero_copy => {
+            RawReader::new_zero_copy(name, payload_bytes, entry_count, dtype, delayed_connect).or_py()
+        }
+        None => RawReader::new(name, payload_bytes, entry_count, dtype, delayed_connect).or_py(),
+        Some(_) if enable_zero_copy => Err(PyValueError::new_err(
+            "schema cannot be combined with enable_zero_copy",
+        )),
+        Some(schema) => {
+            let (Some(pb), Some(tc)) = (payload_bytes, entry_count) else {
+                return Err(PyValueError::new_err(
+                    "schema requires entry_length and entry_count",
+                ));
+            };
+            RawReader::new_with_schema(name, pb, tc, dtype, &schema).or_py()
+        }
+    }
+}
 // ── Bytes channel ───────────────────────────────────────────────────────────
 /// Reader end of a byte-oriented ZeroChannel.
 #[pyclass(name = "BytesReader", module = "zerochannel", unsendable)]
@@ -32,20 +62,24 @@ impl PyBytesReader {
     /// exclusive zero-copy reader role; it raises `ChannelRoleConflict` if a
     /// live process already holds it.
     #[new]
-    #[pyo3(signature = (name, *, entry_length=None, entry_count=None, delayed_connect=true, enable_zero_copy=false))]
+    #[pyo3(signature = (name, *, entry_length=None, entry_count=None, delayed_connect=true, enable_zero_copy=false, schema=None))]
     fn new(
         name: &str,
         entry_length: Option<usize>,
         entry_count: Option<usize>,
         delayed_connect: bool,
         enable_zero_copy: bool,
+        schema: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
-        let build = if enable_zero_copy {
-            RawReader::new_zero_copy
-        } else {
-            RawReader::new
-        };
-        let inner = build(name, entry_length, entry_count, Dtype::U8, delayed_connect).or_py()?;
+        let inner = open_reader(
+            name,
+            entry_length,
+            entry_count,
+            Dtype::U8,
+            delayed_connect,
+            enable_zero_copy,
+            schema,
+        )?;
         Ok(Self { inner })
     }
 
@@ -53,6 +87,15 @@ impl PyBytesReader {
     #[getter]
     fn entry_length(&self) -> usize {
         self.inner.payload_bytes()
+    }
+
+    /// The channel's schema as `bytes`, or `None` when it has none.
+    ///
+    /// Attaches a deferred channel first; `None` too while it is still absent.
+    #[getter]
+    fn schema<'py>(&mut self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyBytes>>> {
+        self.inner.connect().or_py()?;
+        Ok(schema_value(py, self.inner.schema()))
     }
 
     /// Sequence number of the last entry this reader returned (0 if none).
@@ -161,28 +204,25 @@ impl PyFloat64Reader {
     /// exclusive zero-copy reader role; it raises `ChannelRoleConflict` if a
     /// live process already holds it.
     #[new]
-    #[pyo3(signature = (name, *, entry_length=None, entry_count=None, delayed_connect=true, enable_zero_copy=false))]
+    #[pyo3(signature = (name, *, entry_length=None, entry_count=None, delayed_connect=true, enable_zero_copy=false, schema=None))]
     fn new(
         name: &str,
         entry_length: Option<usize>,
         entry_count: Option<usize>,
         delayed_connect: bool,
         enable_zero_copy: bool,
+        schema: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let payload_bytes = entry_length.map(|n| n.saturating_mul(F64_BYTES));
-        let build = if enable_zero_copy {
-            RawReader::new_zero_copy
-        } else {
-            RawReader::new
-        };
-        let inner = build(
+        let inner = open_reader(
             name,
             payload_bytes,
             entry_count,
             Dtype::F64,
             delayed_connect,
-        )
-        .or_py()?;
+            enable_zero_copy,
+            schema,
+        )?;
         Ok(Self { inner })
     }
 
@@ -190,6 +230,15 @@ impl PyFloat64Reader {
     #[getter]
     fn entry_length(&self) -> usize {
         self.inner.payload_bytes() / F64_BYTES
+    }
+
+    /// The channel's schema as `bytes`, or `None` when it has none.
+    ///
+    /// Attaches a deferred channel first; `None` too while it is still absent.
+    #[getter]
+    fn schema<'py>(&mut self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyBytes>>> {
+        self.inner.connect().or_py()?;
+        Ok(schema_value(py, self.inner.schema()))
     }
 
     /// Sequence number of the last entry this reader returned (0 if none).

@@ -954,6 +954,69 @@ class TestExclusiveRoles:
         Float64Writer(name, entry_length=1, entry_count=8)
 
 
+# ── Schema ───────────────────────────────────────────────────────────────────
+
+
+class TestSchema:
+    SCHEMA = '{"fields": [{"name": "t", "offset": 0}]}'
+
+    def test_reader_that_owns_the_geometry_stores_the_schema(self):
+        name = _name()
+        owner = Float64Reader(name, entry_length=2, entry_count=8, schema=self.SCHEMA)
+        writer = Float64Writer(name)
+        assert owner.schema == writer.schema == self.SCHEMA.encode()
+        writer.write(np.array([1.0, 2.0]))
+        np.testing.assert_array_equal(owner.read()[1], [1.0, 2.0])
+        with pytest.raises(ValueError):
+            Float64Reader(name, entry_length=2, entry_count=8, schema="{}")
+        with pytest.raises(ValueError):
+            Float64Reader(_name(), schema=self.SCHEMA)
+        with pytest.raises(ValueError):
+            BytesReader(_name(), entry_length=8, entry_count=2, schema=self.SCHEMA, enable_zero_copy=True)
+
+    def test_schema_reaches_readers(self):
+        name = _name()
+        writer = Float64Writer(name, entry_length=2, entry_count=8, schema=self.SCHEMA)
+        reader = Float64Reader(name)
+        assert writer.schema == self.SCHEMA.encode()
+        assert reader.schema == self.SCHEMA.encode()
+        writer.write(np.array([1.0, 2.0]))
+        _, payload = reader.read()
+        np.testing.assert_array_equal(payload, [1.0, 2.0])
+
+    def test_bytes_schema_and_bytes_reader(self):
+        name = _name()
+        _writer = BytesWriter(name, entry_length=8, entry_count=4, schema=b"\x00raw")
+        assert BytesReader(name).schema == b"\x00raw"
+
+    def test_no_schema_is_none(self):
+        name = _name()
+        writer = Float64Writer(name, entry_length=1, entry_count=4)
+        assert writer.schema is None
+        assert Float64Reader(name).schema is None
+
+    def test_deferred_reader_reads_schema_on_access(self):
+        name = _name()
+        reader = Float64Reader(name)
+        assert reader.schema is None
+        _writer = Float64Writer(name, entry_length=1, entry_count=4, schema=self.SCHEMA)
+        assert reader.schema == self.SCHEMA.encode()
+
+    def test_schema_needs_geometry(self):
+        with pytest.raises(ValueError):
+            Float64Writer(_name(), schema=self.SCHEMA)
+
+    def test_schema_must_match(self):
+        name = _name()
+        _writer = Float64Writer(name, entry_length=1, entry_count=4, schema=self.SCHEMA)
+        with pytest.raises(ValueError):
+            BytesWriter(name, entry_length=8, entry_count=4, schema="{}")
+
+    def test_schema_type_is_checked(self):
+        with pytest.raises(TypeError):
+            Float64Writer(_name(), entry_length=1, entry_count=4, schema=42)
+
+
 # ── Segment lifecycle ────────────────────────────────────────────────────────
 
 

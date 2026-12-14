@@ -9,7 +9,7 @@
 use shared_memory::Shmem;
 use zerochannel_core::{zc_reader_owner, Dtype, Element, ReadHandle, ZeroChannelError};
 
-use crate::lifecycle::{claim_role, open_or_create, release_role, try_attach};
+use crate::lifecycle::{claim_role, open_or_create, release_role, schema_copy, try_attach};
 
 /// Reader end of a ZeroChannel ring buffer, operating on raw bytes.
 ///
@@ -30,6 +30,8 @@ pub struct RawReader {
     /// The ring protocol, bound to `shmem` once a segment exists.
     inner: Option<zerochannel_core::RawReader>,
     shmem: Option<Shmem>,
+    /// The channel's schema, copied when the segment is bound.
+    schema: Option<Vec<u8>>,
 }
 
 // Safety: the core reader holds a raw pointer into process-shared memory whose
@@ -59,7 +61,33 @@ impl RawReader {
             payload_bytes,
             entry_count,
             dtype,
+            None,
             delayed_connect,
+            false,
+        )
+    }
+
+    /// Create a channel for reading that carries `schema` (one-copy path).
+    ///
+    /// For a reader that owns the channel's geometry, as when a server
+    /// creates the channels its clients write: the reader creates the segment
+    /// with the schema, or checks that an existing segment carries the same
+    /// one, exactly as [`RawWriter::new_with_schema`](crate::RawWriter::new_with_schema)
+    /// does. Writers that then attach without a schema accept it.
+    pub fn new_with_schema(
+        name: &str,
+        payload_bytes: usize,
+        entry_count: usize,
+        dtype: Dtype,
+        schema: &[u8],
+    ) -> Result<Self, ZeroChannelError> {
+        Self::open(
+            name,
+            Some(payload_bytes),
+            Some(entry_count),
+            dtype,
+            Some(schema),
+            false,
             false,
         )
     }
@@ -87,6 +115,7 @@ impl RawReader {
             payload_bytes,
             entry_count,
             dtype,
+            None,
             delayed_connect,
             true,
         )
@@ -97,6 +126,7 @@ impl RawReader {
         payload_bytes: Option<usize>,
         entry_count: Option<usize>,
         dtype: Dtype,
+        schema: Option<&[u8]>,
         delayed_connect: bool,
         enable_zero_copy: bool,
     ) -> Result<Self, ZeroChannelError> {
@@ -107,9 +137,10 @@ impl RawReader {
             enable_zero_copy,
             inner: None,
             shmem: None,
+            schema: None,
         };
         if let Some((shmem, header)) =
-            open_or_create(name, payload_bytes, entry_count, dtype, delayed_connect)?
+            open_or_create(name, payload_bytes, entry_count, dtype, schema, delayed_connect)?
         {
             this.bind(shmem, &header)?;
         }
@@ -134,8 +165,16 @@ impl RawReader {
         }
         // SAFETY: `shmem` stays alive in `self.shmem` for as long as `inner`.
         self.inner = Some(unsafe { zerochannel_core::RawReader::attach(ptr, header) });
+        self.schema = schema_copy(&shmem, header);
         self.shmem = Some(shmem);
         Ok(())
+    }
+
+    /// The channel's schema, or `None` when it has none or a deferred channel
+    /// is unconnected (see [`RawReader::connect`]).
+    #[inline]
+    pub fn schema(&self) -> Option<&[u8]> {
+        self.schema.as_deref()
     }
 
     /// Base address of the mapped segment, or null while unconnected.

@@ -8,7 +8,7 @@
 use shared_memory::Shmem;
 use zerochannel_core::{writer_owner, Dtype, WriteHandle, ZeroChannelError};
 
-use crate::lifecycle::{claim_role, open_or_create, release_role, try_attach};
+use crate::lifecycle::{claim_role, open_or_create, release_role, schema_copy, try_attach};
 
 /// Single-writer end of a ZeroChannel ring buffer, operating on raw bytes.
 ///
@@ -22,6 +22,8 @@ pub struct RawWriter {
     /// The ring protocol, bound to `shmem` once a segment exists.
     inner: Option<zerochannel_core::RawWriter>,
     shmem: Option<Shmem>,
+    /// The channel's schema, copied when the segment is bound.
+    schema: Option<Vec<u8>>,
 }
 
 // Safety: the core writer holds a raw pointer into process-shared memory whose
@@ -46,15 +48,51 @@ impl RawWriter {
         dtype: Dtype,
         delayed_connect: bool,
     ) -> Result<Self, ZeroChannelError> {
+        Self::open(name, payload_bytes, entry_count, dtype, None, delayed_connect)
+    }
+
+    /// Create a channel for writing that carries `schema`, a description of
+    /// its entries stored once in the segment and readable by every peer
+    /// through [`RawReader::schema`](crate::RawReader::schema).
+    ///
+    /// The schema is immutable, like the geometry: if the channel already
+    /// exists, its schema must be byte-for-byte the same. ZeroChannel does not
+    /// interpret it; JSON is the convention.
+    pub fn new_with_schema(
+        name: &str,
+        payload_bytes: usize,
+        entry_count: usize,
+        dtype: Dtype,
+        schema: &[u8],
+    ) -> Result<Self, ZeroChannelError> {
+        Self::open(
+            name,
+            Some(payload_bytes),
+            Some(entry_count),
+            dtype,
+            Some(schema),
+            false,
+        )
+    }
+
+    fn open(
+        name: &str,
+        payload_bytes: Option<usize>,
+        entry_count: Option<usize>,
+        dtype: Dtype,
+        schema: Option<&[u8]>,
+        delayed_connect: bool,
+    ) -> Result<Self, ZeroChannelError> {
         let mut this = Self {
             name: name.to_string(),
             dtype,
             delayed_connect,
             inner: None,
             shmem: None,
+            schema: None,
         };
         if let Some((shmem, header)) =
-            open_or_create(name, payload_bytes, entry_count, dtype, delayed_connect)?
+            open_or_create(name, payload_bytes, entry_count, dtype, schema, delayed_connect)?
         {
             this.bind(shmem, &header)?;
         }
@@ -73,8 +111,16 @@ impl RawWriter {
         claim_role(unsafe { writer_owner(ptr) }, "writer", &self.name)?;
         // SAFETY: `shmem` stays alive in `self.shmem` for as long as `inner`.
         self.inner = Some(unsafe { zerochannel_core::RawWriter::attach(ptr, header) });
+        self.schema = schema_copy(&shmem, header);
         self.shmem = Some(shmem);
         Ok(())
+    }
+
+    /// The channel's schema, or `None` when it has none or a deferred channel
+    /// is unconnected.
+    #[inline]
+    pub fn schema(&self) -> Option<&[u8]> {
+        self.schema.as_deref()
     }
 
     /// Payload bytes per entry (0 while a deferred channel is unconnected).

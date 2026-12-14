@@ -80,6 +80,28 @@ out = np.empty(7, dtype=np.float64)
 reader.read(out=out)
 ```
 
+### Schema
+
+A channel can describe its own entries. The creator passes a `schema` (`str` or
+`bytes`; JSON by convention), stored once in the segment next to the geometry,
+and every peer reads it back, so a tool that knows nothing about the producer
+can still decode the entries:
+
+```python
+import json
+
+schema = json.dumps({"fields": [{"name": "t", "offset": 0}, {"name": "q", "offset": 1, "count": 6}]})
+writer = Float64Writer("/arm_state", entry_length=7, entry_count=1024, schema=schema)
+
+reader = Float64Reader("/arm_state")
+fields = json.loads(reader.schema)["fields"]   # reader.schema is bytes, or None
+```
+
+The schema is immutable, like the geometry: an existing channel must carry the
+same schema. ZeroChannel does not interpret it. Whichever side owns the layout
+supplies it; a one-copy reader that creates its input channel can pass
+`schema=` too.
+
 ### Zero-Copy Writing
 
 The writer can also fill a slot in place before publishing it. Acquire the next

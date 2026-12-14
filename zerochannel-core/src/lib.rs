@@ -47,10 +47,11 @@ pub mod zerocopy;
 
 pub use error::ZeroChannelError;
 pub use metadata::{
-    check_dtype, check_geometry, entry_bytes, high_watermark, init_header, payload_offset,
-    read_header, required_bytes, segment_owner, seq_cell, validate_header, writer_owner,
-    zc_reader_owner, Dtype, Element, Header, HEADER_BYTES, MAGIC, MAGIC_VERSION, OFF_DTYPE,
-    OFF_ENTRY_COUNT, OFF_LAST_ENTRY_SEQ, OFF_MAGIC, OFF_PAYLOAD_BYTES, OFF_SEGMENT_OWNER,
+    check_dtype, check_geometry, check_schema, entry_bytes, high_watermark, init_header,
+    payload_offset, read_header, required_bytes, schema_of, schema_offset, segment_bytes,
+    segment_owner, seq_cell, validate_header, writer_owner, zc_reader_owner, Dtype, Element,
+    Header, HEADER_BYTES, MAGIC, MAGIC_VERSION, MAX_SCHEMA_BYTES, OFF_DTYPE, OFF_ENTRY_COUNT,
+    OFF_LAST_ENTRY_SEQ, OFF_MAGIC, OFF_PAYLOAD_BYTES, OFF_SCHEMA_BYTES, OFF_SEGMENT_OWNER,
     OFF_WRITER_OWNER, OFF_WRITE_INDEX, OFF_ZC_READER_OWNER, READ_RETRIES, SLOT_ALIGN, VERSION,
 };
 pub use reader::RawReader;

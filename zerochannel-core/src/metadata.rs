@@ -13,7 +13,7 @@ use crate::error::ZeroChannelError;
 
 // ── Layout constants ────────────────────────────────────────────────────────
 
-/// Size of the prefix header — nine `u64` fields.
+/// Size of the prefix header — ten `u64` fields.
 ///
 /// The layout is split into an immutable half and a mutable half:
 ///
@@ -28,12 +28,14 @@ use crate::error::ZeroChannelError;
 /// | `48..56` | `zero_copy_reader_owner` — PID, `0` when unclaimed | mutable |
 /// | `56..64` | `current_write_index` | mutable |
 /// | `64..72` | `last_entry_seq` | mutable |
+/// | `72..80` | `schema_bytes` — length of the schema, `0` for none | immutable |
 ///
-/// The first 32 bytes are written once at creation and validated once at
-/// attach; everything that changes during the channel's life follows.
+/// The immutable fields are written once at creation and validated once at
+/// attach. The schema itself follows the ring (see [`schema_offset`]), so
+/// slot offsets do not depend on it.
 ///
 /// A multiple of [`SLOT_ALIGN`], so the first ring slot is aligned.
-pub const HEADER_BYTES: usize = 72;
+pub const HEADER_BYTES: usize = 80;
 
 /// Byte offset of the combined `magic` + `version` word.
 pub const OFF_MAGIC: usize = 0;
@@ -65,6 +67,17 @@ pub const OFF_WRITE_INDEX: usize = 56;
 /// Byte offset of `last_entry_seq` (the writer's high watermark) in the header.
 pub const OFF_LAST_ENTRY_SEQ: usize = 64;
 
+/// Byte offset of `schema_bytes`, the length of the schema stored after the
+/// ring (`0` when the channel has none).
+pub const OFF_SCHEMA_BYTES: usize = 72;
+
+/// Largest schema a channel may carry, in bytes.
+///
+/// A schema describes the entries (field names, offsets, units); it is not a
+/// place for bulk data. The bound also keeps a corrupt header from making a
+/// reader map or copy an absurd length.
+pub const MAX_SCHEMA_BYTES: usize = 1 << 20;
+
 /// Identifies the segment as a ZeroChannel ring — ASCII `ZCHN`.
 ///
 /// A segment name is just a string in a global namespace, so a channel can
@@ -79,7 +92,10 @@ pub const MAGIC: u32 = 0x5A43_484E;
 /// binary attaching to it. Nothing else catches that: the opener-visible
 /// segment length is page-rounded by the OS, so a size check cannot
 /// distinguish a 1064-byte v1 segment from a 1080-byte v2 one.
-pub const VERSION: u32 = 1;
+///
+/// v2 added `schema_bytes` to the header and the optional schema after the
+/// ring.
+pub const VERSION: u32 = 2;
 
 /// `magic` in the high half, `version` in the low half.
 pub const MAGIC_VERSION: u64 = ((MAGIC as u64) << 32) | VERSION as u64;
@@ -178,10 +194,33 @@ pub fn entry_bytes(payload_bytes: usize) -> usize {
     SLOT_ALIGN + payload_bytes
 }
 
-/// Total shared-memory allocation: header + entry_count slots.
+/// Bytes of the header and the ring: header + entry_count slots.
 #[inline]
 pub fn required_bytes(payload_bytes: usize, entry_count: usize) -> usize {
     HEADER_BYTES + entry_count * entry_bytes(payload_bytes)
+}
+
+/// Byte offset of the schema, which directly follows the ring.
+#[inline]
+pub fn schema_offset(payload_bytes: usize, entry_count: usize) -> usize {
+    required_bytes(payload_bytes, entry_count)
+}
+
+/// Total shared-memory allocation: header, ring and schema.
+#[inline]
+pub fn segment_bytes(payload_bytes: usize, entry_count: usize, schema_bytes: usize) -> usize {
+    required_bytes(payload_bytes, entry_count) + schema_bytes
+}
+
+/// Reject a schema longer than [`MAX_SCHEMA_BYTES`].
+pub fn check_schema(schema: &[u8]) -> Result<(), ZeroChannelError> {
+    if schema.len() > MAX_SCHEMA_BYTES {
+        return Err(ZeroChannelError::InvalidArgument(format!(
+            "schema is {} bytes, the limit is {MAX_SCHEMA_BYTES}",
+            schema.len()
+        )));
+    }
+    Ok(())
 }
 
 /// Byte offset of the payload of ring slot `idx`.
@@ -221,6 +260,16 @@ pub struct Header {
     pub dtype: u64,
     /// The writer's high watermark, as last persisted.
     pub last_entry_seq: u64,
+    /// Length of the schema stored after the ring (0 for none).
+    pub schema_bytes: usize,
+}
+
+impl Header {
+    /// Total bytes the segment must span for this header.
+    #[inline]
+    pub fn segment_bytes(&self) -> usize {
+        segment_bytes(self.payload_bytes, self.entry_count, self.schema_bytes)
+    }
 }
 
 /// Validate that an existing header is compatible with the requested element
@@ -253,28 +302,35 @@ pub fn validate_header(
     Ok(())
 }
 
-/// Write the immutable half of the header and zero the rest.
+/// Write the immutable half of the header and the schema, and zero the rest.
 ///
 /// The magic word goes down **last**: until it lands the segment reads as
 /// uninitialized, so a peer that attaches mid-initialization backs off instead
-/// of consuming a half-written geometry. `owner_pid` is stamped before the
-/// magic for the same reason — whoever lays down the header owns the segment,
-/// and publishing that atomically with the magic means no racing peer can
-/// claim the deed out from under the creator.
+/// of consuming a half-written geometry or schema. `owner_pid` is stamped
+/// before the magic for the same reason — whoever lays down the header owns
+/// the segment, and publishing that atomically with the magic means no racing
+/// peer can claim the deed out from under the creator.
 ///
 /// # Safety
 ///
 /// `base` must point at a mapped segment of at least
-/// `required_bytes(payload_bytes, entry_count)` bytes.
+/// `segment_bytes(payload_bytes, entry_count, schema.len())` bytes.
 pub unsafe fn init_header(
     base: *mut u8,
     payload_bytes: usize,
     entry_count: usize,
     dtype: Dtype,
     owner_pid: u64,
+    schema: &[u8],
 ) {
     let size = required_bytes(payload_bytes, entry_count);
     core::ptr::write_bytes(base, 0, size);
+    core::ptr::copy_nonoverlapping(
+        schema.as_ptr(),
+        base.add(schema_offset(payload_bytes, entry_count)),
+        schema.len(),
+    );
+    core::ptr::write(base.add(OFF_SCHEMA_BYTES) as *mut u64, schema.len() as u64);
     core::ptr::write(
         base.add(OFF_PAYLOAD_BYTES) as *mut u64,
         payload_bytes as u64,
@@ -312,14 +368,38 @@ pub unsafe fn read_header(base: *const u8) -> Result<Option<Header>, ZeroChannel
             VERSION
         )));
     }
-    Ok(Some(Header {
+    let header = Header {
         payload_bytes: core::ptr::read(base.add(OFF_PAYLOAD_BYTES) as *const u64) as usize,
         entry_count: core::ptr::read(base.add(OFF_ENTRY_COUNT) as *const u64) as usize,
         write_index: core::ptr::read(base.add(OFF_WRITE_INDEX) as *const u64) as usize,
         dtype: core::ptr::read(base.add(OFF_DTYPE) as *const u64),
         last_entry_seq: (*(base.add(OFF_LAST_ENTRY_SEQ) as *const AtomicU64))
             .load(Ordering::Acquire),
-    }))
+        schema_bytes: core::ptr::read(base.add(OFF_SCHEMA_BYTES) as *const u64) as usize,
+    };
+    if header.schema_bytes > MAX_SCHEMA_BYTES {
+        return Err(ZeroChannelError::InvalidArgument(format!(
+            "corrupt ZeroChannel header: schema_bytes {} exceeds {MAX_SCHEMA_BYTES}",
+            header.schema_bytes
+        )));
+    }
+    Ok(Some(header))
+}
+
+/// Borrow the schema stored after the ring.
+///
+/// The schema is immutable once the magic is published, so the borrow stays
+/// valid for as long as the mapping does.
+///
+/// # Safety
+///
+/// `base` must point at a mapped segment of at least
+/// [`Header::segment_bytes`] bytes, described by `header`.
+pub unsafe fn schema_of<'a>(base: *const u8, header: &Header) -> &'a [u8] {
+    core::slice::from_raw_parts(
+        base.add(schema_offset(header.payload_bytes, header.entry_count)),
+        header.schema_bytes,
+    )
 }
 
 // ── Header field accessors ──────────────────────────────────────────────────

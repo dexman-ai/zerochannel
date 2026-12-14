@@ -87,6 +87,27 @@ impl<T: Element> Writer<T> {
         })
     }
 
+    /// Create a channel for writing `entry_length` elements of `T` per entry
+    /// that carries `schema` (see [`RawWriter::new_with_schema`]).
+    pub fn new_with_schema(
+        name: &str,
+        entry_length: usize,
+        entry_count: usize,
+        schema: &[u8],
+    ) -> Result<Self, ZeroChannelError> {
+        let payload_bytes = entry_length.saturating_mul(size_of::<T>());
+        Ok(Self {
+            raw: RawWriter::new_with_schema(name, payload_bytes, entry_count, T::DTYPE, schema)?,
+            _marker: PhantomData,
+        })
+    }
+
+    /// The channel's schema, or `None` when it has none.
+    #[inline]
+    pub fn schema(&self) -> Option<&[u8]> {
+        self.raw.schema()
+    }
+
     /// Number of `T` elements per entry (0 if deferred and unknown).
     #[inline]
     pub fn entry_length(&self) -> usize {
@@ -145,6 +166,21 @@ impl<T: Element> Reader<T> {
         })
     }
 
+    /// Create a channel for reading that carries `schema`, for a reader that
+    /// owns the geometry (see [`RawReader::new_with_schema`]).
+    pub fn new_with_schema(
+        name: &str,
+        entry_length: usize,
+        entry_count: usize,
+        schema: &[u8],
+    ) -> Result<Self, ZeroChannelError> {
+        let payload_bytes = entry_length.saturating_mul(size_of::<T>());
+        Ok(Self {
+            raw: RawReader::new_with_schema(name, payload_bytes, entry_count, T::DTYPE, schema)?,
+            _marker: PhantomData,
+        })
+    }
+
     /// Create or open a shared-memory channel for zero-copy reading.
     ///
     /// Claims the channel's exclusive zero-copy reader role, which
@@ -172,6 +208,12 @@ impl<T: Element> Reader<T> {
     #[inline]
     pub fn entry_length(&self) -> usize {
         self.raw.payload_bytes() / size_of::<T>()
+    }
+
+    /// The channel's schema, or `None` when it has none or is unconnected.
+    #[inline]
+    pub fn schema(&self) -> Option<&[u8]> {
+        self.raw.schema()
     }
 
     /// Sequence number of the last entry this reader returned (0 if none).

@@ -6,11 +6,38 @@
 
 use crate::python::errors::IntoPyResult;
 use crate::python::zerocopy::{HandleWriter, Layout, PyWriteHandle};
-use crate::python::F64_BYTES;
+use crate::python::{schema_arg, schema_value, F64_BYTES};
 use crate::{Dtype, RawWriter};
 use numpy::PyReadonlyArray1;
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::types::PyBytes;
 use std::cell::Cell;
+
+/// Open a writer, with `schema` when one is given.
+///
+/// A schema is stored by the participant that creates the segment, so it needs
+/// the geometry.
+fn open_writer(
+    name: &str,
+    payload_bytes: Option<usize>,
+    entry_count: Option<usize>,
+    dtype: Dtype,
+    delayed_connect: bool,
+    schema: Option<&Bound<'_, PyAny>>,
+) -> PyResult<RawWriter> {
+    match schema_arg(schema)? {
+        None => RawWriter::new(name, payload_bytes, entry_count, dtype, delayed_connect).or_py(),
+        Some(schema) => {
+            let (Some(pb), Some(tc)) = (payload_bytes, entry_count) else {
+                return Err(PyValueError::new_err(
+                    "schema requires entry_length and entry_count",
+                ));
+            };
+            RawWriter::new_with_schema(name, pb, tc, dtype, &schema).or_py()
+        }
+    }
+}
 
 // ── Bytes channel ───────────────────────────────────────────────────────────
 
@@ -26,19 +53,36 @@ pub(crate) struct PyBytesWriter {
 #[pymethods]
 impl PyBytesWriter {
     /// Create or attach to a shared-memory channel for writing bytes.
+    ///
+    /// `schema` (`str` or `bytes`, JSON by convention) describes the entries.
+    /// It is stored once in the segment by its creator and needs the geometry;
+    /// an existing channel must carry the same schema.
     #[new]
-    #[pyo3(signature = (name, *, entry_length=None, entry_count=None, delayed_connect=false))]
+    #[pyo3(signature = (name, *, entry_length=None, entry_count=None, delayed_connect=false, schema=None))]
     fn new(
         name: &str,
         entry_length: Option<usize>,
         entry_count: Option<usize>,
         delayed_connect: bool,
+        schema: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         // Dtype::U8 is opaque: a bytes endpoint attaches to a channel of any
         // declared element type.
-        let inner =
-            RawWriter::new(name, entry_length, entry_count, Dtype::U8, delayed_connect).or_py()?;
+        let inner = open_writer(
+            name,
+            entry_length,
+            entry_count,
+            Dtype::U8,
+            delayed_connect,
+            schema,
+        )?;
         Ok(Self { inner })
+    }
+
+    /// The channel's schema as `bytes`, or `None` when it has none.
+    #[getter]
+    fn schema<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyBytes>> {
+        schema_value(py, self.inner.schema())
     }
 
     /// Bytes per entry (0 while a deferred channel is unconnected).
@@ -99,24 +143,33 @@ pub(crate) struct PyFloat64Writer {
 #[pymethods]
 impl PyFloat64Writer {
     /// Create or attach to a shared-memory channel for writing `float64`.
+    ///
+    /// `schema` is as for `BytesWriter`.
     #[new]
-    #[pyo3(signature = (name, *, entry_length=None, entry_count=None, delayed_connect=false))]
+    #[pyo3(signature = (name, *, entry_length=None, entry_count=None, delayed_connect=false, schema=None))]
     fn new(
         name: &str,
         entry_length: Option<usize>,
         entry_count: Option<usize>,
         delayed_connect: bool,
+        schema: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let payload_bytes = entry_length.map(|n| n.saturating_mul(F64_BYTES));
-        let inner = RawWriter::new(
+        let inner = open_writer(
             name,
             payload_bytes,
             entry_count,
             Dtype::F64,
             delayed_connect,
-        )
-        .or_py()?;
+            schema,
+        )?;
         Ok(Self { inner })
+    }
+
+    /// The channel's schema as `bytes`, or `None` when it has none.
+    #[getter]
+    fn schema<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyBytes>> {
+        schema_value(py, self.inner.schema())
     }
 
     /// Number of `float64` elements per entry (0 while deferred).

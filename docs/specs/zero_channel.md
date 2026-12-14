@@ -45,28 +45,30 @@ that header, so a second claimant is rejected across process boundaries (§2.1).
 | `entry_count` | Number of entries in the circular buffer |
 | `slot_align` | `8` — required alignment and size granularity of a ring slot |
 | `entry_bytes` | `8 + payload_bytes` — size in bytes of one entry |
-| `header_bytes` | `72` — size of the prefix header (see §1.2) |
-| `required_bytes` | `header_bytes + entry_count × entry_bytes` — total allocation size |
+| `header_bytes` | `80` — size of the prefix header (see §1.2) |
+| `required_bytes` | `header_bytes + entry_count × entry_bytes` — size of the header and the ring |
+| `schema_bytes` | Length of the optional schema, `0` for none, at most 1 MiB (see §1.7) |
+| `segment_bytes` | `required_bytes + schema_bytes` — total allocation size |
 
 ### 1.2 Header Prefix Block
 
-The first 72 bytes of the shared-memory region form a header. The **first 32
-bytes are immutable** — written once at creation and only ever validated
-afterwards. The **remainder is mutable** — role claims and writer state that
-change over the channel's life. Keeping the two apart means the words a reader
-validates once are never in a line that a writer is dirtying.
+The first 80 bytes of the shared-memory region form a header. Some fields are
+**immutable** — written once at creation and only ever validated afterwards.
+The rest are **mutable** — role claims and writer state that change over the
+channel's life.
 
 | Byte Range | Content |
 |---|---|
-| `0..8` | `AtomicU64` — `magic`/`version`: `0x5A43484E` (`"ZCHN"`) in the high 32 bits, layout version in the low 32 |
+| `0..8` | `AtomicU64` — `magic`/`version`: `0x5A43484E` (`"ZCHN"`) in the high 32 bits, layout version (`2`) in the low 32 |
 | `8..16` | `u64` — `payload_bytes` (stride): payload bytes per entry |
 | `16..24` | `u64` — `entry_count`: number of entries in the ring |
 | `24..32` | `u64` — `dtype`: element type tag (`0 = u8`, `1 = i64`, `2 = f64`) |
-| `32..40` | `AtomicU64` — `writer_owner`: PID of the process holding the writer role (`0` if free) |
-| `40..48` | `AtomicU64` — `zero_copy_reader_owner`: PID holding the zero-copy reader role (`0` if free) |
-| `48..56` | `u64` — `current_write_index`: next slot to be written by the writer |
-| `56..64` | `AtomicU64` — `last_entry_seq`: highest sequence number the writer has committed (`0` before the first write) |
-| `64..72` | `AtomicU64` — `segment_owner`: PID of the process responsible for unlinking the segment (`0` if free) |
+| `32..40` | `AtomicU64` — `segment_owner`: PID of the process responsible for unlinking the segment (`0` if free) |
+| `40..48` | `AtomicU64` — `writer_owner`: PID of the process holding the writer role (`0` if free) |
+| `48..56` | `AtomicU64` — `zero_copy_reader_owner`: PID holding the zero-copy reader role (`0` if free) |
+| `56..64` | `u64` — `current_write_index`: next slot to be written by the writer |
+| `64..72` | `AtomicU64` — `last_entry_seq`: highest sequence number the writer has committed (`0` before the first write) |
+| `72..80` | `u64` — `schema_bytes`: length of the schema stored after the ring (immutable; see §1.7) |
 
 The header allows a process that did not create the segment to discover the
 buffer geometry, the element type and the current write cursor by reading these
@@ -160,14 +162,40 @@ portable.
 
 After allocation the entire buffer region must be zeroed (all header, sequence,
 and data bytes set to `0`). The creator then writes `payload_bytes`,
-`entry_count` and `dtype` into the 64-byte header prefix block (see §1.2),
-leaving `current_write_index`, `last_entry_seq` and both owner fields at `0`,
-and finally stores the `magic`/`version` word behind a `Release` fence. Writing
+`entry_count`, `dtype`, `segment_owner`, `schema_bytes` and the schema itself
+(see §1.7), leaving `current_write_index`, `last_entry_seq` and the role fields
+at `0`, and finally stores the `magic`/`version` word behind a `Release` fence. Writing
 the magic last is what makes the initialization atomic from a peer's point of
 view: until it lands, the segment reads as reserved-but-unfinished and no
 participant will trust its geometry. `shared_memory::ShmemConf` zero-fills on
 creation, but `init_header` re-zeroes anyway, since a segment may also be
 initialized in place after a creator died partway through.
+
+### 1.7 Schema
+
+A channel may carry a **schema**: up to 1 MiB of bytes that describe its
+entries (field names, offsets, units, the timestamp field), stored once,
+directly after the ring at offset `required_bytes`. ZeroChannel does not
+interpret it; JSON is the convention. It lets a peer that knows nothing about
+the producer — a recorder, a debugger — decode the entries.
+
+* **Placement.** The schema follows the ring, so slot offsets do not depend on
+  it; `schema_bytes` in the header gives its length (`0` for none).
+* **Immutable, like the geometry.** The creator writes it before the magic, so
+  any peer that sees the channel sees the complete schema. A channel whose
+  layout changes is a new channel.
+* **Who stores it.** Only a participant that supplies the geometry can supply a
+  schema. That may be the writer or a reader: whichever side owns the
+  channel's layout (`RawWriter::new_with_schema`, `RawReader::new_with_schema`,
+  `Writer::<T>::new_with_schema`, `Reader::<T>::new_with_schema`, or Python
+  `schema=` on either end; one-copy readers only). If the segment already exists, its schema must be byte-for-byte
+  the same, or the constructor fails with `InvalidArgument` / `ValueError`.
+  Participants that supply no schema accept whatever the segment carries.
+* **Reading it.** `schema()` on every Rust endpoint and the `schema` property in
+  Python return the bytes, or `None` when the channel has none or a deferred
+  endpoint is not yet connected. The Python reader property connects first.
+* **Bounds.** Attaching checks that the mapping spans `segment_bytes`, and a
+  header claiming more than 1 MiB is rejected as corrupt.
 
 ---
 
@@ -751,6 +779,7 @@ class BytesWriter:
         entry_length: int | None = None,
         entry_count: int | None = None,
         delayed_connect: bool = False,
+        schema: str | bytes | None = None,
     ) -> None:
         """Create or attach to a shared-memory channel for writing bytes.
 
@@ -768,6 +797,10 @@ class BytesWriter:
             If ``True`` and the segment does not yet exist (and sizes are
             not supplied), construction succeeds and the first ``write()``
             call will attempt to connect.
+        schema : str or bytes, optional
+            Description of the entries, stored once in the segment (§1.7).
+            Requires `entry_length` and `entry_count`; an existing
+            segment must carry the same schema (`ValueError` otherwise).
 
         Raises
         ------
@@ -838,6 +871,7 @@ class BytesReader:
         entry_count: int | None = None,
         delayed_connect: bool = True,
         enable_zero_copy: bool = False,
+        schema: str | bytes | None = None,
     ) -> None:
         """Create or attach to a shared-memory channel for reading bytes.
 
@@ -850,7 +884,9 @@ class BytesReader:
         ----------
         enable_zero_copy : bool
             Opt into ``try_acquire()``. Claims the channel's single zero-copy
-            reader role; one-copy readers remain unrestricted.
+            reader role; one-copy readers remain unrestricted. Cannot be
+            combined with `schema`, which a reader that owns the channel's
+            layout may supply as a writer would.
 
         Raises
         ------
@@ -944,6 +980,7 @@ class Float64Writer:
         entry_length: int | None = None,
         entry_count: int | None = None,
         delayed_connect: bool = False,
+        schema: str | bytes | None = None,
     ) -> None:
         """Create or attach to a shared-memory channel for writing float64.
 
@@ -962,6 +999,10 @@ class Float64Writer:
             If ``True`` and the segment does not yet exist (and sizes are
             not supplied), construction succeeds and the first ``write()``
             call will attempt to connect.
+        schema : str or bytes, optional
+            Description of the entries, stored once in the segment (§1.7).
+            Requires `entry_length` and `entry_count`; an existing
+            segment must carry the same schema (`ValueError` otherwise).
 
         Raises
         ------
@@ -1038,6 +1079,7 @@ class Float64Reader:
         entry_count: int | None = None,
         delayed_connect: bool = True,
         enable_zero_copy: bool = False,
+        schema: str | bytes | None = None,
     ) -> None:
         """Create or attach to a shared-memory channel for reading float64.
 
@@ -1050,7 +1092,9 @@ class Float64Reader:
         ----------
         enable_zero_copy : bool
             Opt into ``try_acquire()``. Claims the channel's single zero-copy
-            reader role; one-copy readers remain unrestricted.
+            reader role; one-copy readers remain unrestricted. Cannot be
+            combined with `schema`, which a reader that owns the channel's
+            layout may supply as a writer would.
 
         Raises
         ------
@@ -1313,6 +1357,20 @@ impl RawWriter {
         delayed_connect: bool,
     ) -> Result<Self, ZeroChannelError> { .. }
 
+    /// Create a channel that carries `schema` (§1.7). Supplies the geometry,
+    /// so it may create the segment; an existing segment must carry the same
+    /// schema.
+    pub fn new_with_schema(
+        name: &str,
+        payload_bytes: usize,
+        entry_count: usize,
+        dtype: Dtype,
+        schema: &[u8],
+    ) -> Result<Self, ZeroChannelError> { .. }
+
+    /// The channel's schema, `None` when it has none or is unconnected.
+    pub fn schema(&self) -> Option<&[u8]> { .. }
+
     /// Payload bytes per entry (`0` while deferred and unconnected).
     pub fn payload_bytes(&self) -> usize { .. }
 
@@ -1381,6 +1439,17 @@ impl RawReader {
         entry_count: Option<usize>,
         dtype: Dtype,
         delayed_connect: bool,
+    ) -> Result<Self, ZeroChannelError> { .. }
+
+    /// One-copy reader that creates the channel with `schema` (§1.7), for a
+    /// reader that owns the layout. An existing segment must carry the same
+    /// schema.
+    pub fn new_with_schema(
+        name: &str,
+        payload_bytes: usize,
+        entry_count: usize,
+        dtype: Dtype,
+        schema: &[u8],
     ) -> Result<Self, ZeroChannelError> { .. }
 
     /// Create or open a shared-memory channel for zero-copy reading.
@@ -1501,6 +1570,14 @@ impl<T: Element> Writer<T> {
         delayed_connect: bool,
     ) -> Result<Self, ZeroChannelError> { .. }
 
+    pub fn new_with_schema(
+        name: &str,
+        entry_length: usize,
+        entry_count: usize,
+        schema: &[u8],
+    ) -> Result<Self, ZeroChannelError> { .. }
+
+    pub fn schema(&self) -> Option<&[u8]> { .. }
     pub fn entry_length(&self) -> usize { .. }
     pub fn last_entry_seq(&self) -> u64 { .. }
     pub fn write(&mut self, data: &[T]) -> Result<(), ZeroChannelError> { .. }
@@ -1517,6 +1594,14 @@ impl<T: Element> Reader<T> {
         delayed_connect: bool,
     ) -> Result<Self, ZeroChannelError> { .. }
 
+    /// One-copy reader that creates the channel with `schema` (§1.7).
+    pub fn new_with_schema(
+        name: &str,
+        entry_length: usize,
+        entry_count: usize,
+        schema: &[u8],
+    ) -> Result<Self, ZeroChannelError> { .. }
+
     /// Zero-copy reader. Claims the channel's exclusive zero-copy reader role
     /// and enables `try_acquire`; returns `RoleConflict` if it is taken.
     pub fn new_zero_copy(
@@ -1526,6 +1611,7 @@ impl<T: Element> Reader<T> {
         delayed_connect: bool,
     ) -> Result<Self, ZeroChannelError> { .. }
 
+    pub fn schema(&self) -> Option<&[u8]> { .. }
     pub fn entry_length(&self) -> usize { .. }
     pub fn last_entry_seq(&self) -> u64 { .. }
     pub fn writer_entry_seq(&self) -> u64 { .. }

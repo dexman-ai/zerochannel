@@ -664,6 +664,96 @@ fn stale_layout_version_is_rejected() {
     ));
 }
 
+// ── Schema ──────────────────────────────────────────────────────────────
+
+const SCHEMA: &[u8] = br#"{"fields": [{"name": "t", "offset": 0}]}"#;
+
+#[test]
+fn schema_reaches_every_peer() {
+    let name = unique_name("schema");
+    let mut writer = Float64Writer::new_with_schema(&name, 4, 8, SCHEMA).unwrap();
+    assert_eq!(writer.schema(), Some(SCHEMA));
+
+    let mut reader = Float64Reader::new(&name, None, None, false).unwrap();
+    assert_eq!(reader.schema(), Some(SCHEMA));
+
+    // The schema follows the ring, so entries are unaffected by it.
+    writer.write(&[1.0, 2.0, 3.0, 4.0]).unwrap();
+    for i in 0..20 {
+        writer.write(&[i as f64; 4]).unwrap();
+    }
+    let (_, last) = std::iter::from_fn(|| reader.read(None).unwrap()).last().unwrap();
+    assert_eq!(last, vec![19.0; 4]);
+    assert_eq!(reader.schema(), Some(SCHEMA));
+}
+
+#[test]
+fn channel_without_schema_has_none() {
+    let name = unique_name("noschema");
+    let writer = Float64Writer::new(&name, Some(4), Some(8), false).unwrap();
+    let reader = Float64Reader::new(&name, None, None, false).unwrap();
+    assert_eq!(writer.schema(), None);
+    assert_eq!(reader.schema(), None);
+}
+
+#[test]
+fn deferred_reader_sees_schema_once_connected() {
+    let name = unique_name("schemadelay");
+    let mut reader = Float64Reader::new(&name, None, None, true).unwrap();
+    assert_eq!(reader.schema(), None);
+
+    let mut writer = Float64Writer::new_with_schema(&name, 2, 4, SCHEMA).unwrap();
+    writer.write(&[1.0, 2.0]).unwrap();
+    assert!(reader.read(None).unwrap().is_some());
+    assert_eq!(reader.schema(), Some(SCHEMA));
+}
+
+#[test]
+fn schema_must_match_an_existing_channel() {
+    let name = unique_name("schemamismatch");
+    let _owner = Float64Writer::new_with_schema(&name, 2, 4, SCHEMA).unwrap();
+
+    // Attaching with geometry but no schema accepts whatever is there.
+    let reader = Float64Reader::new(&name, Some(2), Some(4), false).unwrap();
+    assert_eq!(reader.schema(), Some(SCHEMA));
+
+    assert!(matches!(
+        RawWriter::new_with_schema(&name, 16, 4, Dtype::F64, b"{}"),
+        Err(ZeroChannelError::InvalidArgument(_))
+    ));
+}
+
+#[test]
+fn reader_that_owns_the_geometry_stores_the_schema() {
+    let name = unique_name("schemareader");
+    let mut owner = Float64Reader::new_with_schema(&name, 2, 4, SCHEMA).unwrap();
+    assert_eq!(owner.schema(), Some(SCHEMA));
+
+    // A writer attaching without geometry accepts it, and so does another
+    // reader supplying the same schema; a different one is refused.
+    let mut writer = Float64Writer::new(&name, None, None, false).unwrap();
+    assert_eq!(writer.schema(), Some(SCHEMA));
+    assert!(Float64Reader::new_with_schema(&name, 2, 4, SCHEMA).is_ok());
+    assert!(matches!(
+        Float64Reader::new_with_schema(&name, 2, 4, b"{}"),
+        Err(ZeroChannelError::InvalidArgument(_))
+    ));
+
+    writer.write(&[1.0, 2.0]).unwrap();
+    assert_eq!(owner.read(None).unwrap().unwrap().1, vec![1.0, 2.0]);
+}
+
+#[test]
+fn oversized_schema_is_rejected() {
+    let name = unique_name("schemabig");
+    let schema = vec![b' '; zerochannel_core::MAX_SCHEMA_BYTES + 1];
+    assert!(matches!(
+        Float64Writer::new_with_schema(&name, 2, 4, &schema),
+        Err(ZeroChannelError::InvalidArgument(_))
+    ));
+    assert!(try_open(&name).is_none());
+}
+
 #[test]
 fn unlink_removes_the_segment() {
     let name = unique_name("unlink");
@@ -697,6 +787,7 @@ fn orphan_segment(name: &str, payload_bytes: usize, entry_count: usize) {
             entry_count,
             Dtype::F64,
             current_pid(),
+            &[],
         );
         // `init_header` stamps the *calling* process as owner, but the test
         // process is very much alive. Overwrite the deed with a PID that
